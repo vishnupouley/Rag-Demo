@@ -1,11 +1,13 @@
-from typing import List, Dict, Tuple
 from dotenv import load_dotenv
+from typing import List, Dict
 import gradio as gr
+import traceback
 import textwrap
+import inspect
 import os
 
+from wiki_retriever import Retriever
 from llm_client import LLMClient
-from retriever import Retriever
 
 # -----------------------------------
 # Config & environment
@@ -22,32 +24,6 @@ HF_CHAT_MODEL = os.getenv("HF_CHAT_MODEL", "google/flan-t5-large")  # a chat-cap
 LOCAL_EMBED_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 # -----------------------------------
-# Context + provenance builder (must be before its usage)
-# -----------------------------------
-def build_context_with_provenance(top_items: List[Tuple[int, float]], paragraphs: List[str], max_chars: int = 2500) -> Tuple[str, List[str]]:
-    """
-    top_items: list of (index, score)
-    paragraphs: list of all paragraphs corresponding to indices
-    Returns:
-      - context string: concatenation of top paragraphs (may truncate if too long)
-      - sources: list of provenance strings (idx + score + snippet)
-    """
-    sources = []
-    parts = []
-    for (idx, score) in top_items:
-        # safety: check idx in range
-        if idx < 0 or idx >= len(paragraphs):
-            continue
-        txt = paragraphs[idx]
-        parts.append(txt)
-        snippet = txt[:200].replace("\n", " ").strip()
-        sources.append(f"[{idx}] score={score:.4f} : {snippet}...")
-    context = "\n\n".join(parts)
-    if len(context) > max_chars:
-        context = context[:max_chars] + " ... (truncated)"
-    return context, sources
-
-# -----------------------------------
 # Gradio UI with history
 # -----------------------------------
 def create_app_chat():
@@ -55,55 +31,114 @@ def create_app_chat():
     llm = LLMClient(hf_token=HUGGINGFACE_TOKEN, hf_chat_model=HF_CHAT_MODEL)
 
     with gr.Blocks() as demo:
-        gr.Markdown("# RAG Chat (Fixed) — FAISS + HF Chat Model")
-        history_state = gr.State([])
-
+        gr.Markdown("# RAG Chat — FAISS + HF (single-file)")
         with gr.Row():
             with gr.Column():
-                wiki_title = gr.Textbox(value="Hayao_Miyazaki", label="Wikipedia page title (underscores)")
-                query_in = gr.Textbox(value="What was Studio Ghibli's first film?", label="Query")
+                wiki_title = gr.Textbox(value="Cristiano_Ronaldo", label="Wikipedia page title (use underscores)")
+                query_in = gr.Textbox(value="How many goals did Ronaldo score overall in his career till September 2025? How many left for 1000?", label="Query")
                 chunk_style = gr.Radio(choices=["paragraphs", "chars"], value="paragraphs", label="Chunk style")
                 top_k = gr.Slider(minimum=1, maximum=10, step=1, value=3, label="Top K paragraphs")
+                force_recompute = gr.Checkbox(value=False, label="Force recompute embeddings & index (ignore cache)")
                 run_btn = gr.Button("Ask")
             with gr.Column():
-                provider_out = gr.Textbox(label="Provider", interactive=False)
-                paragraphs_out = gr.Textbox(label="Retrieved Paragraphs", lines=10)
-                sources_out = gr.Textbox(label="Provenance", lines=5)
-                answer_out = gr.Textbox(label="Answer", lines=5)
+                provider_out = gr.Textbox(label="Provider (which backend served the answer)")
+                paragraphs_out = gr.Textbox(label="Retrieved Paragraphs", lines=12)
+                sources_out = gr.Textbox(label="Provenance (snippets)", lines=6)
+                answer_out = gr.Textbox(label="LLM Answer", lines=6)
+                debug_out = gr.Textbox(label="Debug/Status", lines=6)
 
-        def run_rag_chat(wiki_title: str, query: str, chunk_style: str, top_k: int, history: List[Dict[str, str]]):
-            # 1) fetch paragraphs + index
-            retriever.load_wikipedia(wiki_title, chunk_style=chunk_style)
-            retriever.prepare_embeddings_and_index(wiki_title, chunk_style=chunk_style)
-            # 2) retrieval
-            hits, texts = retriever.query(query, top_k=top_k)
-            # 3) build context + sources
-            context, sources = build_context_with_provenance(hits, retriever.paragraphs)
-            # 4) build message history
+        history_state = gr.State([])
+
+        def run_rag(wiki_title: str, query: str, chunk_style: str, top_k: int, force_recompute: bool, history: List[Dict[str,str]]):
+            debug_msgs = []
+            try:
+                # 1) load page and paragraphs
+                paras = retriever.load_wikipedia(wiki_title, chunk_style=chunk_style)
+                debug_msgs.append(f"Loaded page: {len(paras)} paragraphs. Latest revision: {retriever.latest_revision}")
+                # 2) prepare embeddings + index (revision-aware)
+                retriever.prepare_embeddings_and_index(wiki_title, chunk_style=chunk_style, force_recompute=force_recompute)
+                debug_msgs.append("Embeddings & FAISS index ready.")
+            except Exception as e:
+                tb = traceback.format_exc()
+                return "none", "", "", f"ERROR during retrieval setup: {e}\n{tb}", "\n".join(debug_msgs)
+
+            # 3) defensive call to retrieval: support different possible method names
+            retrieval_fn = None
+            for name in ("query", "search", "get_most_similar_paragraphs", "retrieve"):
+                if hasattr(retriever, name) and callable(getattr(retriever, name)):
+                    retrieval_fn = getattr(retriever, name)
+                    break
+            if retrieval_fn is None:
+                return "none", "", "", f"ERROR: retriever object missing query method. Available attributes: {dir(retriever)}", "\n".join(debug_msgs)
+
+            try:
+                # If the function expects different args, try to adapt:
+                sig = inspect.signature(retrieval_fn)
+                if len(sig.parameters) == 2:
+                    # probably (query_text, top_k)
+                    hits, texts = retrieval_fn(query, top_k)
+                else:
+                    # try calling with named args and fallback
+                    try:
+                        hits, texts = retrieval_fn(query_text=query, top_k=top_k)
+                    except Exception:
+                        # last resort: call with single arg and assume return shape
+                        res = retrieval_fn(query)
+                        if isinstance(res, tuple) and len(res) == 2:
+                            hits, texts = res
+                        else:
+                            raise RuntimeError("Retriever returned unexpected shape")
+                debug_msgs.append(f"Retrieved top {len(hits)} hits.")
+            except Exception as e:
+                tb = traceback.format_exc()
+                return "none", "", "", f"ERROR during retrieval query: {e}\n{tb}", "\n".join(debug_msgs)
+
+            # 4) build context & provenance
+            # hits is expected as [(idx, score), ...]
+            # if it's list of ints or something, attempt to normalize
+            try:
+                context_parts = []
+                sources = []
+                for (idx, score) in hits:
+                    idx = int(idx)
+                    score = float(score)
+                    snippet = retriever.paragraphs[idx][:200].replace("\n"," ").strip()
+                    context_parts.append(retriever.paragraphs[idx])
+                    sources.append(f"[{idx}] score={score:.4f} : {snippet}...")
+                context = "\n\n".join(context_parts)
+                # truncate if too long
+                if len(context) > 3000:
+                    context = context[:3000] + " ... (truncated)"
+            except Exception as e:
+                return "none", "", "", f"ERROR building context: {e}\n{traceback.format_exc()}", "\n".join(debug_msgs)
+
+            # 5) prepare messages (include revision metadata)
+            page_rev = retriever.latest_revision or "unknown"
             messages = []
             if not history:
-                messages.append({"role":"system", "content":"You are a helpful assistant. Use the context to answer questions. If you don't know, say you don't know."})
-            # include past messages
-            messages.extend(history)
-            messages.append({"role":"user", "content": context + "\n\nQUESTION: " + query})
+                messages.append({"role":"system", "content":"You are a concise, conservative assistant. Use only the CONTEXT. If the answer is not in the context, say 'I don't know'."})
+            else:
+                messages.extend(history)
+            # give the model explicit signal about context recency
+            messages.append({"role":"system", "content": f"CONTEXT_LAST_UPDATED: {page_rev}"})
+            messages.append({"role":"user", "content": f"CONTEXT:\n{context}\n\nQUESTION:\n{query}"})
 
-            result = llm.generate_chat(messages, max_tokens=256, temperature=0.0)
-            answer = result["text"]
-            provider = result["provider"]
+            # 6) call LLM
+            gen = llm.generate_chat(messages, max_tokens=400, temperature=0.0)
+            answer = gen.get("text", "")
+            provider = gen.get("provider", "unknown")
 
-            new_history = history + [{"role":"user", "content": query}, {"role":"assistant", "content": answer}]
+            # 7) update history and produce pretty outputs
+            new_history = history + [{"role":"user","content":query}, {"role":"assistant","content":answer}]
+            pretty_hits = [f"--- paragraph idx={idx} (score={score:.4f}) ---\n{textwrap.fill(txt, width=90)}" for (idx, score), txt in zip(hits, texts)]
+            debug_msgs.append("LLM call done. Provider: " + provider)
+            return provider, "\n\n".join(pretty_hits), "\n".join(sources), answer, "\n".join(debug_msgs), new_history
 
-            pretty_hits = []
-            for (idx, score), txt in zip(hits, texts):
-                pretty = f"--- paragraph idx={idx} (score={score:.4f}) ---\n{textwrap.fill(txt, width=90)}"
-                pretty_hits.append(pretty)
-
-            return provider, "\n\n".join(pretty_hits), "\n".join(sources), answer, new_history
-
+        # note: Gradio output ordering: we return provider, paragraphs, sources, answer, debug, history
         run_btn.click(
-            run_rag_chat,
-            inputs=[wiki_title, query_in, chunk_style, top_k, history_state],
-            outputs=[provider_out, paragraphs_out, sources_out, answer_out, history_state]
+            run_rag,
+            inputs=[wiki_title, query_in, chunk_style, top_k, force_recompute, history_state],
+            outputs=[provider_out, paragraphs_out, sources_out, answer_out, debug_out, history_state]
         )
 
     return demo
